@@ -1,153 +1,287 @@
 """
 Lakehouse Exploratory Data Analysis (EDA)
 
-Reads Parquet files (or Delta/Iceberg tables via DuckDB) from a local path
-or S3/ADLS URI and produces a structured EDA report.
+Connects to the Remitly lakehouse via Trino using OAuth2 browser-based
+authentication and runs a structured EDA profile on any table.
 
 Usage:
-    python lakehouse_eda.py --path <table_path> [options]
+    python lakehouse_eda.py --table <schema.table> [options]
 
 Examples:
-    python lakehouse_eda.py --path ./data/orders/
-    python lakehouse_eda.py --path s3://my-bucket/lakehouse/orders/
-    python lakehouse_eda.py --path ./data/orders/ --format delta
-    python lakehouse_eda.py --path ./data/orders/ --sample 50000 --output report.txt
+    # Preprod (default)
+    python lakehouse_eda.py --table payments.transactions
+
+    # Production
+    python lakehouse_eda.py --table payments.transactions --env prod
+
+    # Limit analysis to a random sample, save report to file
+    python lakehouse_eda.py --table payments.transactions --sample 500000 --output report.txt
+
+    # Fully-qualified name (overrides --env catalog)
+    python lakehouse_eda.py --table lakehouse.payments.transactions
 """
 
 import argparse
-import sys
 import textwrap
 from pathlib import Path
 
-import duckdb
 import pandas as pd
+import trino
+from trino.auth import OAuth2Authentication
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Environment config
 # ---------------------------------------------------------------------------
 
-def _connect(path: str, fmt: str) -> tuple[duckdb.DuckDBPyConnection, str]:
-    """Return a DuckDB connection and the FROM clause for the target table."""
-    con = duckdb.connect()
-
-    if fmt == "delta":
-        con.execute("INSTALL delta; LOAD delta;")
-        from_clause = f"delta_scan('{path}')"
-    elif fmt == "iceberg":
-        con.execute("INSTALL iceberg; LOAD iceberg;")
-        from_clause = f"iceberg_scan('{path}')"
-    else:
-        # Generic: Parquet files, a directory, or a glob pattern
-        if Path(path).is_dir() or path.startswith("s3://") or path.startswith("az://"):
-            from_clause = f"read_parquet('{path}/**/*.parquet', hive_partitioning=true)"
-        else:
-            from_clause = f"read_parquet('{path}')"
-
-    return con, from_clause
+ENVIRONMENTS = {
+    "preprod": {
+        "host": "lakehouse-router-preprod.us-west-2.remitly.com",
+        "port": 443,
+        "catalog": "lakehouse",
+    },
+    "prod": {
+        "host": "lakehouse-router-prod.us-west-2.remitly.com",
+        "port": 443,
+        "catalog": "lakehouse",
+    },
+}
 
 
-def _section(title: str) -> str:
-    bar = "=" * 60
-    return f"\n{bar}\n  {title}\n{bar}\n"
+# ---------------------------------------------------------------------------
+# Connection
+# ---------------------------------------------------------------------------
+
+class _MemoryTokenCache:
+    """In-memory OAuth2 token cache (cleared when the process exits)."""
+
+    def __init__(self) -> None:
+        self._store: dict[str, str] = {}
+
+    def get_token_from_cache(self, key: str) -> str | None:
+        return self._store.get(key)
+
+    def save_token_to_cache(self, key: str, token: str) -> None:
+        self._store[key] = token
+
+
+# Module-level cache so the token survives across multiple queries in one run.
+_TOKEN_CACHE = _MemoryTokenCache()
+
+
+def connect(env: str) -> trino.dbapi.Connection:
+    cfg = ENVIRONMENTS[env]
+    return trino.dbapi.connect(
+        host=cfg["host"],
+        port=cfg["port"],
+        http_scheme="https",
+        auth=OAuth2Authentication(token_cache=_TOKEN_CACHE),
+        catalog=cfg["catalog"],
+        session_properties={"timezone": "UTC"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Query helpers
+# ---------------------------------------------------------------------------
+
+def _query(conn: trino.dbapi.Connection, sql: str) -> pd.DataFrame:
+    cur = conn.cursor()
+    cur.execute(sql)
+    rows = cur.fetchall()
+    cols = [d[0] for d in cur.description]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _scalar(conn: trino.dbapi.Connection, sql: str):
+    cur = conn.cursor()
+    cur.execute(sql)
+    return cur.fetchone()[0]
+
+
+def _resolve_table(table: str, catalog: str) -> str:
+    """Ensure the table reference is fully qualified (catalog.schema.table)."""
+    parts = table.split(".")
+    if len(parts) == 3:
+        return table
+    if len(parts) == 2:
+        return f"{catalog}.{table}"
+    raise ValueError(
+        f"--table must be 'schema.table' or 'catalog.schema.table', got: {table!r}"
+    )
+
+
+def _sample_clause(table_ref: str, sample_rows: int | None, total_rows: int) -> str:
+    """Return a FROM clause that scans either the full table or a BERNOULLI sample."""
+    if sample_rows is None or sample_rows >= total_rows:
+        return table_ref
+    pct = max(0.001, min(100.0, sample_rows / total_rows * 100))
+    return f"{table_ref} TABLESAMPLE BERNOULLI ({pct:.4f})"
 
 
 # ---------------------------------------------------------------------------
 # EDA steps
 # ---------------------------------------------------------------------------
 
-def schema_overview(con: duckdb.DuckDBPyConnection, from_clause: str) -> pd.DataFrame:
-    return con.execute(f"DESCRIBE SELECT * FROM {from_clause} LIMIT 0").df()
+def get_schema(conn: trino.dbapi.Connection, table_ref: str) -> pd.DataFrame:
+    # SHOW COLUMNS returns: Column, Type, Extra, Comment
+    return _query(conn, f"SHOW COLUMNS FROM {table_ref}")
 
 
-def row_count(con: duckdb.DuckDBPyConnection, from_clause: str) -> int:
-    return con.execute(f"SELECT COUNT(*) FROM {from_clause}").fetchone()[0]
+def get_row_count(conn: trino.dbapi.Connection, table_ref: str) -> int:
+    return _scalar(conn, f"SELECT COUNT(*) FROM {table_ref}")
 
 
-def sample_rows(con: duckdb.DuckDBPyConnection, from_clause: str, n: int = 5) -> pd.DataFrame:
-    return con.execute(f"SELECT * FROM {from_clause} USING SAMPLE {n}").df()
+def get_sample_rows(conn: trino.dbapi.Connection, table_ref: str, n: int = 5) -> pd.DataFrame:
+    return _query(conn, f"SELECT * FROM {table_ref} ORDER BY rand() LIMIT {n}")
 
 
-def null_summary(con: duckdb.DuckDBPyConnection, from_clause: str, columns: list[str]) -> pd.DataFrame:
-    total = con.execute(f"SELECT COUNT(*) FROM {from_clause}").fetchone()[0]
-    rows = []
-    for col in columns:
-        null_count = con.execute(
-            f'SELECT COUNT(*) FROM {from_clause} WHERE "{col}" IS NULL'
-        ).fetchone()[0]
-        rows.append(
-            {
-                "column": col,
-                "null_count": null_count,
-                "null_pct": round(null_count / total * 100, 2) if total else 0,
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def numeric_stats(con: duckdb.DuckDBPyConnection, from_clause: str, columns: list[str]) -> pd.DataFrame:
-    if not columns:
-        return pd.DataFrame()
-    col_exprs = ", ".join(
-        f'MIN("{c}"), MAX("{c}"), AVG("{c}"), STDDEV_POP("{c}"), '
-        f'PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY "{c}"), '
-        f'PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "{c}"), '
-        f'PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY "{c}")'
-        for c in columns
+def get_null_summary(
+    conn: trino.dbapi.Connection, from_clause: str, columns: list[str], total_rows: int
+) -> pd.DataFrame:
+    null_exprs = ", ".join(
+        f"SUM(CASE WHEN \"{c}\" IS NULL THEN 1 ELSE 0 END)" for c in columns
     )
-    row = con.execute(f"SELECT {col_exprs} FROM {from_clause}").fetchone()
+    sql = f"SELECT {null_exprs} FROM {from_clause}"
+    row = conn.cursor()
+    row.execute(sql)
+    counts = row.fetchone()
 
     records = []
-    for i, col in enumerate(columns):
-        base = i * 7
+    for col, null_count in zip(columns, counts):
         records.append(
             {
                 "column": col,
-                "min": row[base],
-                "max": row[base + 1],
-                "mean": round(row[base + 2], 4) if row[base + 2] is not None else None,
-                "stddev": round(row[base + 3], 4) if row[base + 3] is not None else None,
-                "p25": row[base + 4],
-                "p50": row[base + 5],
-                "p75": row[base + 6],
+                "null_count": null_count,
+                "null_pct": round(null_count / total_rows * 100, 2) if total_rows else 0,
             }
         )
     return pd.DataFrame(records)
 
 
-def cardinality_summary(con: duckdb.DuckDBPyConnection, from_clause: str, columns: list[str], top_n: int = 5) -> dict:
+def get_numeric_stats(
+    conn: trino.dbapi.Connection, from_clause: str, columns: list[str]
+) -> pd.DataFrame:
+    if not columns:
+        return pd.DataFrame()
+
+    # One pass: all columns in a single query
+    exprs = ", ".join(
+        f'MIN("{c}") AS "{c}__min", '
+        f'MAX("{c}") AS "{c}__max", '
+        f'AVG(CAST("{c}" AS DOUBLE)) AS "{c}__avg", '
+        f'STDDEV(CAST("{c}" AS DOUBLE)) AS "{c}__std", '
+        f'approx_percentile(CAST("{c}" AS DOUBLE), 0.25) AS "{c}__p25", '
+        f'approx_percentile(CAST("{c}" AS DOUBLE), 0.50) AS "{c}__p50", '
+        f'approx_percentile(CAST("{c}" AS DOUBLE), 0.75) AS "{c}__p75"'
+        for c in columns
+    )
+    df = _query(conn, f"SELECT {exprs} FROM {from_clause}")
+    row = df.iloc[0]
+
+    records = []
+    for col in columns:
+        def _v(suffix):
+            v = row.get(f"{col}__{suffix}")
+            return round(float(v), 4) if v is not None else None
+
+        records.append(
+            {
+                "column": col,
+                "min": row.get(f"{col}__min"),
+                "max": row.get(f"{col}__max"),
+                "mean": _v("avg"),
+                "stddev": _v("std"),
+                "p25": _v("p25"),
+                "p50": _v("p50"),
+                "p75": _v("p75"),
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def get_cardinality(
+    conn: trino.dbapi.Connection, from_clause: str, columns: list[str], top_n: int = 5
+) -> dict:
     result = {}
     for col in columns:
-        card = con.execute(
-            f'SELECT COUNT(DISTINCT "{col}") FROM {from_clause}'
-        ).fetchone()[0]
-        top = con.execute(
-            f'SELECT "{col}", COUNT(*) AS cnt FROM {from_clause} '
-            f'GROUP BY 1 ORDER BY cnt DESC LIMIT {top_n}'
-        ).df()
+        card = _scalar(
+            conn, f'SELECT approx_distinct("{col}") FROM {from_clause}'
+        )
+        top = _query(
+            conn,
+            f'SELECT "{col}" AS value, COUNT(*) AS cnt '
+            f'FROM {from_clause} GROUP BY 1 ORDER BY cnt DESC LIMIT {top_n}',
+        )
         result[col] = {"cardinality": card, "top_values": top}
     return result
 
 
-def partition_summary(con: duckdb.DuckDBPyConnection, from_clause: str, columns: list[str]) -> pd.DataFrame:
-    """Row counts per partition column (heuristic: cols with low cardinality)."""
-    if not columns:
+def get_partition_distribution(
+    conn: trino.dbapi.Connection,
+    table_ref: str,
+    partition_cols: list[str],
+) -> pd.DataFrame:
+    """Row counts per partition key directly from table metadata."""
+    if not partition_cols:
         return pd.DataFrame()
-    group_by = ", ".join(f'"{c}"' for c in columns)
-    return con.execute(
-        f"SELECT {group_by}, COUNT(*) AS row_count FROM {from_clause} "
-        f"GROUP BY {group_by} ORDER BY row_count DESC LIMIT 50"
-    ).df()
+    group_by = ", ".join(f'"{c}"' for c in partition_cols)
+    return _query(
+        conn,
+        f"SELECT {group_by}, COUNT(*) AS row_count "
+        f"FROM {table_ref} "
+        f"GROUP BY {group_by} ORDER BY row_count DESC LIMIT 50",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Column classification (Trino types)
+# ---------------------------------------------------------------------------
+
+NUMERIC_PREFIXES = (
+    "tinyint", "smallint", "integer", "int", "bigint", "real",
+    "double", "decimal", "numeric", "float",
+)
+
+
+def classify_columns(schema: pd.DataFrame) -> tuple[list[str], list[str]]:
+    numeric_cols, cat_cols = [], []
+    for _, row in schema.iterrows():
+        col = row["Column"]
+        dtype = str(row["Type"]).lower().split("(")[0].strip()
+        if any(dtype.startswith(p) for p in NUMERIC_PREFIXES):
+            numeric_cols.append(col)
+        else:
+            cat_cols.append(col)
+    return numeric_cols, cat_cols
+
+
+def detect_partition_cols(
+    conn: trino.dbapi.Connection, from_clause: str, cat_cols: list[str]
+) -> list[str]:
+    """Heuristic: string/date columns with ≤ 200 distinct values."""
+    result = []
+    for col in cat_cols:
+        card = _scalar(conn, f'SELECT approx_distinct("{col}") FROM {from_clause}')
+        if card <= 200:
+            result.append(col)
+    return result
 
 
 # ---------------------------------------------------------------------------
 # Report rendering
 # ---------------------------------------------------------------------------
 
+def _section(title: str) -> str:
+    bar = "=" * 60
+    return f"\n{bar}\n  {title}\n{bar}\n"
+
+
 def render_report(
-    path: str,
-    fmt: str,
+    env: str,
+    table_ref: str,
     total_rows: int,
+    sampled_rows: int | None,
     schema: pd.DataFrame,
     sample: pd.DataFrame,
     nulls: pd.DataFrame,
@@ -159,13 +293,15 @@ def render_report(
     lines = []
 
     lines.append(_section("LAKEHOUSE EDA REPORT"))
-    lines.append(f"  Path   : {path}")
-    lines.append(f"  Format : {fmt}")
-    lines.append(f"  Rows   : {total_rows:,}")
-    lines.append(f"  Columns: {len(schema)}\n")
+    lines.append(f"  Table      : {table_ref}")
+    lines.append(f"  Environment: {env}")
+    lines.append(f"  Total rows : {total_rows:,}")
+    if sampled_rows:
+        lines.append(f"  Analysed   : ~{sampled_rows:,} rows (BERNOULLI sample)")
+    lines.append(f"  Columns    : {len(schema)}\n")
 
     lines.append(_section("SCHEMA"))
-    lines.append(schema.to_string(index=False))
+    lines.append(schema[["Column", "Type"]].to_string(index=False))
 
     lines.append(_section("SAMPLE ROWS (5 random)"))
     with pd.option_context("display.max_columns", None, "display.width", 120):
@@ -179,9 +315,9 @@ def render_report(
         lines.append(num_stats.to_string(index=False))
 
     if cardinality:
-        lines.append(_section("CARDINALITY & TOP VALUES (categorical / string columns)"))
+        lines.append(_section("CARDINALITY & TOP VALUES (non-numeric columns)"))
         for col, info in cardinality.items():
-            lines.append(f"\n  [{col}]  distinct values: {info['cardinality']:,}")
+            lines.append(f"\n  [{col}]  approx distinct: {info['cardinality']:,}")
             lines.append(
                 textwrap.indent(info["top_values"].to_string(index=False), "    ")
             )
@@ -198,81 +334,51 @@ def render_report(
 # Main
 # ---------------------------------------------------------------------------
 
-NUMERIC_TYPES = {
-    "TINYINT", "SMALLINT", "INTEGER", "INT", "BIGINT", "HUGEINT",
-    "FLOAT", "DOUBLE", "DECIMAL", "REAL", "NUMERIC",
-}
-CATEGORICAL_TYPES = {"VARCHAR", "TEXT", "CHAR", "BOOLEAN", "DATE", "TIMESTAMP", "UUID"}
-
-
-def classify_columns(schema: pd.DataFrame) -> tuple[list[str], list[str]]:
-    numeric_cols, cat_cols = [], []
-    for _, row in schema.iterrows():
-        dtype = str(row.get("column_type", row.get("dtype", ""))).upper().split("(")[0]
-        col = row.get("column_name", row.get("name", ""))
-        if any(dtype.startswith(t) for t in NUMERIC_TYPES):
-            numeric_cols.append(col)
-        else:
-            cat_cols.append(col)
-    return numeric_cols, cat_cols
-
-
-def detect_partition_cols(schema: pd.DataFrame, cat_cols: list[str], con, from_clause: str) -> list[str]:
-    """Heuristic: categorical columns with very low cardinality (≤ 200 distinct values)."""
-    partition_cols = []
-    for col in cat_cols:
-        card = con.execute(
-            f'SELECT COUNT(DISTINCT "{col}") FROM {from_clause}'
-        ).fetchone()[0]
-        if card <= 200:
-            partition_cols.append(col)
-    return partition_cols
-
-
 def run(args: argparse.Namespace) -> None:
-    print(f"Connecting to {args.path!r} (format={args.format}) …")
-    con, from_clause = _connect(args.path, args.format)
+    cfg = ENVIRONMENTS[args.env]
+    table_ref = _resolve_table(args.table, cfg["catalog"])
 
-    # Optionally limit analysis to a sample
-    if args.sample:
-        analysis_clause = (
-            f"(SELECT * FROM {from_clause} USING SAMPLE {args.sample} ROWS)"
-        )
-        print(f"Sampling {args.sample:,} rows for analysis …")
-    else:
-        analysis_clause = from_clause
+    print(f"Connecting to {cfg['host']} (env={args.env}) …")
+    print("A browser window will open for OAuth2 authentication on the first query.\n")
+    conn = connect(args.env)
 
     print("Reading schema …")
-    schema = schema_overview(con, from_clause)
-
-    print("Counting rows …")
-    total_rows = row_count(con, from_clause)
-
-    print("Fetching sample rows …")
-    sample = sample_rows(con, analysis_clause)
-
+    schema = get_schema(conn, table_ref)
+    all_cols = schema["Column"].tolist()
     numeric_cols, cat_cols = classify_columns(schema)
 
+    print("Counting rows …")
+    total_rows = get_row_count(conn, table_ref)
+
+    from_clause = _sample_clause(table_ref, args.sample, total_rows)
+    sampled = args.sample if args.sample and args.sample < total_rows else None
+    if sampled:
+        print(f"Using BERNOULLI sample (~{sampled:,} rows) for analysis …")
+
+    print("Fetching sample rows …")
+    sample_df = get_sample_rows(conn, table_ref)
+
     print("Computing null counts …")
-    all_cols = list(schema.get("column_name", schema.get("name", schema.iloc[:, 0])))
-    nulls = null_summary(con, analysis_clause, all_cols)
+    analysis_rows = sampled or total_rows
+    nulls = get_null_summary(conn, from_clause, all_cols, analysis_rows)
 
     print("Computing numeric statistics …")
-    num_stats = numeric_stats(con, analysis_clause, numeric_cols) if numeric_cols else pd.DataFrame()
+    num_stats = get_numeric_stats(conn, from_clause, numeric_cols)
 
-    print("Computing cardinality for categorical columns …")
-    cardinality = cardinality_summary(con, analysis_clause, cat_cols, top_n=5)
+    print("Computing cardinality for non-numeric columns …")
+    cardinality = get_cardinality(conn, from_clause, cat_cols, top_n=5)
 
     print("Detecting partition columns …")
-    partition_cols = detect_partition_cols(schema, cat_cols, con, analysis_clause)
-    partitions = partition_summary(con, analysis_clause, partition_cols) if partition_cols else pd.DataFrame()
+    partition_cols = detect_partition_cols(conn, from_clause, cat_cols)
+    partitions = get_partition_distribution(conn, table_ref, partition_cols)
 
     report = render_report(
-        path=args.path,
-        fmt=args.format,
+        env=args.env,
+        table_ref=table_ref,
         total_rows=total_rows,
+        sampled_rows=sampled,
         schema=schema,
-        sample=sample,
+        sample=sample_df,
         nulls=nulls,
         num_stats=num_stats,
         cardinality=cardinality,
@@ -289,22 +395,21 @@ def run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Exploratory Data Analysis for lakehouse tables",
+        description="Exploratory Data Analysis for the Remitly lakehouse",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
     parser.add_argument(
-        "--path", required=True,
-        help="Path or URI to the table (directory, glob, or file)",
+        "--table", required=True,
+        help="Table to profile: 'schema.table' or 'catalog.schema.table'",
     )
     parser.add_argument(
-        "--format", default="parquet",
-        choices=["parquet", "delta", "iceberg"],
-        help="Table format (default: parquet)",
+        "--env", default="preprod", choices=["preprod", "prod"],
+        help="Lakehouse environment (default: preprod)",
     )
     parser.add_argument(
         "--sample", type=int, default=None,
-        help="Limit analysis to N randomly sampled rows (default: full scan)",
+        help="Target number of rows for BERNOULLI sampling (default: full scan)",
     )
     parser.add_argument(
         "--output", default=None,
